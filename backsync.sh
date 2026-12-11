@@ -1,13 +1,17 @@
 #!/bin/zsh
 # backsync.sh
 
-# Tool for restoring corrupt backup files by reading corrupt_files.txt, 
+# Tool for restoring corrupt backup files by reading corrupt_files.txt,
 # replacing the dir, and copying the files from known good backup
 # back to primary location.
+# Restores files logged as "Corrupt file", "CRC mismatch" or "Read error".
 # Recommend running check_corrupt_files.sh after running this script.
 
-CORRUPT_FILES_LOG="./corrupt_files.txt"
-LOG_FILE="./backsync_log.txt"
+# Paths relative to this script, matching check_corrupt_files.sh
+SCRIPT_DIR="${0:A:h}"
+CRC32MOD="$SCRIPT_DIR/crc32mod"
+CORRUPT_FILES_LOG="$SCRIPT_DIR/corrupt_files.txt"
+LOG_FILE="$SCRIPT_DIR/backsync_log.txt"
 PRIMARY_DIR=""
 BACKUP_DIR=""
 
@@ -34,27 +38,71 @@ while [[ "$#" -gt 0 ]]; do
   shift
 done
 
+if [[ -z "$PRIMARY_DIR" || -z "$BACKUP_DIR" ]]; then
+    echo "Error: --primary-dir and --backup-dir are required."
+    echo "Use --help for usage information."
+    exit 1
+fi
+# Compare paths without trailing slashes
+PRIMARY_DIR="${PRIMARY_DIR%/}"
+BACKUP_DIR="${BACKUP_DIR%/}"
+
+if [[ ! -d "$BACKUP_DIR" ]]; then
+    echo "Error: Backup directory $BACKUP_DIR does not exist."
+    exit 1
+fi
+
 if [[ ! -f "$CORRUPT_FILES_LOG" ]]; then
     echo "Error: No log file found. Cannot undo."
     exit 1
 fi
 
+timestamp() {
+  date '+%Y-%m-%d %H:%M:%S'
+}
+
 if [[ $DRY_RUN_FLAG -eq 1 ]]; then
-    echo "\n$(date '+%Y-%m-%d %H:%M:%S') - Running in dry-run mode. No files will be restored" | tee -a "$LOG_FILE"
+    echo "\n$(timestamp) - Running in dry-run mode. No files will be restored" | tee -a "$LOG_FILE"
 fi
 
-# For every line in CORRUPT_FILES_LOG, copy the file from backup to primary
-tail -r "$CORRUPT_FILES_LOG" | while read -r LINE; do
-    PRIMARY_FILE=$(echo "$LINE" | sed -n 's;.*Corrupt file: \(.*\);\1;p')
-    BACKUP_FILE=$(echo "$PRIMARY_FILE" | sed "s;${PRIMARY_DIR};${BACKUP_DIR};g")
+# For every logged file in CORRUPT_FILES_LOG, copy the file from backup to primary
+tail -r "$CORRUPT_FILES_LOG" | while IFS= read -r LINE; do
+    case "$LINE" in
+        *" - Corrupt file: "*) REASON="corrupt";  PRIMARY_FILE="${LINE#* - Corrupt file: }" ;;
+        *" - CRC mismatch: "*) REASON="mismatch"; PRIMARY_FILE="${LINE#* - CRC mismatch: }" ;;
+        *" - Read error: "*)   REASON="read";     PRIMARY_FILE="${LINE#* - Read error: }" ;;
+        *) continue ;;
+    esac
 
-    if [[ -e "$BACKUP_FILE" ]]; then
-        if [[ $DRY_RUN_FLAG -eq 0 ]]; then
-            cp "$BACKUP_FILE" "$PRIMARY_FILE"
+    # Swap the directory prefix literally (no regex, so ".", "&" etc. in paths are safe)
+    if [[ "$PRIMARY_FILE" != "$PRIMARY_DIR"/* ]]; then
+        echo "$(timestamp) - Warning: $PRIMARY_FILE is not under $PRIMARY_DIR. Skipping." | tee -a "$LOG_FILE"
+        continue
+    fi
+    BACKUP_FILE="${BACKUP_DIR}${PRIMARY_FILE#"$PRIMARY_DIR"}"
+
+    if [[ ! -f "$BACKUP_FILE" ]]; then
+        echo "$(timestamp) - Warning: File $BACKUP_FILE does not exist. Skipping." | tee -a "$LOG_FILE"
+        continue
+    fi
+
+    # For a checksum mismatch, only restore a backup copy that matches the stored checksum,
+    # so a backup with the same damage never overwrites the primary file.
+    if [[ "$REASON" == "mismatch" ]]; then
+        STORED_CRC=$(tr -d '\r\n' < "${PRIMARY_FILE}.crc32.txt" 2>/dev/null)
+        BACKUP_CRC=$("$CRC32MOD" "$BACKUP_FILE" 2>/dev/null)
+        if [[ -z "$BACKUP_CRC" || "$BACKUP_CRC" != "${STORED_CRC:l}" ]]; then
+            echo "$(timestamp) - Warning: Backup $BACKUP_FILE does not match the stored checksum either. Skipping." | tee -a "$LOG_FILE"
+            continue
         fi
-        echo "$(date '+%Y-%m-%d %H:%M:%S') - Restored: $BACKUP_FILE -> $PRIMARY_FILE" | tee -a "$LOG_FILE"
+    fi
+
+    if [[ $DRY_RUN_FLAG -eq 1 ]]; then
+        echo "$(timestamp) - Would restore: $BACKUP_FILE -> $PRIMARY_FILE" | tee -a "$LOG_FILE"
+    elif cp -p "$BACKUP_FILE" "$PRIMARY_FILE"; then
+        echo "$(timestamp) - Restored: $BACKUP_FILE -> $PRIMARY_FILE" | tee -a "$LOG_FILE"
     else
-        echo "$(date '+%Y-%m-%d %H:%M:%S') - Warning: File $BACKUP_FILE does not exist. Skipping." | tee -a "$LOG_FILE"
+        echo "$(timestamp) - Error: Could not copy $BACKUP_FILE -> $PRIMARY_FILE" | tee -a "$LOG_FILE"
     fi
 done
 

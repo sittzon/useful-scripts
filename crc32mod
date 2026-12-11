@@ -5,7 +5,6 @@
 
 use 5.006;
 use strict;
-use lib qw( blib/lib lib );
 use Archive::Zip;
 use FileHandle;
 
@@ -15,14 +14,19 @@ BEGIN {
 }
 
 my $totalFiles = scalar(@ARGV);
+# Exit non-zero if any file could not be read completely, so callers never
+# store an empty or partial checksum.
+my $exitStatus = 0;
 foreach my $file (@ARGV) {
     if ( -d $file ) {
         warn "$0: ${file}: Is a directory\n";
+        $exitStatus = 1;
         next;
     }
     my $fh = FileHandle->new();
     if ( !$fh->open( $file, 'r' ) ) {
-        warn "$0: $!\n";
+        warn "$0: ${file}: $!\n";
+        $exitStatus = 1;
         next;
     }
     binmode($fh);
@@ -31,6 +35,12 @@ foreach my $file (@ARGV) {
     my $crc = 0;
     while ( $bytesRead = $fh->read( $buffer, 32768 ) ) {
         $crc = Archive::Zip::computeCRC32( $buffer, $crc );
+    }
+    if ( !defined $bytesRead ) {
+        # read() returns undef on an I/O error: the CRC would cover only part of the file.
+        warn "$0: ${file}: read error: $!\n";
+        $exitStatus = 1;
+        next;
     }
     my $fileCrc = sprintf("%08x", $crc);
     printf("$fileCrc");
@@ -49,3 +59,5 @@ foreach my $file (@ARGV) {
 
     print("\n");
 }
+
+exit($exitStatus);
